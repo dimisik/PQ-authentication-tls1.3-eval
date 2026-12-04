@@ -117,7 +117,7 @@ def compute_analytical_chain_metrics(
         verify_ms += issuer.local_verify_ms
         issuer = ica_s
 
-    # Leaf certificate (signed by last ICA)
+    # Leaf certificate (signed by last ICA, or directly by Root CA when num_icas == 0)
     transmitted_bytes += leaf_s.public_key_bytes + issuer.signature_bytes + DER_CERT_METADATA_BYTES
     verify_ms += issuer.local_verify_ms
 
@@ -264,7 +264,7 @@ def generate_real_x509_chain(
         .serial_number(x509.random_serial_number())
         .not_valid_before(now)
         .not_valid_after(not_after)
-        .add_extension(x509.BasicConstraints(ca=True, path_length=len(spec.ica_algs)), critical=True)
+        .add_extension(x509.BasicConstraints(ca=True, path_length=max(0, len(spec.ica_algs))), critical=True)
         .add_extension(
             x509.KeyUsage(
                 digital_signature=True,
@@ -329,7 +329,10 @@ def generate_real_x509_chain(
         .not_valid_before(now)
         .not_valid_after(not_after)
         .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
-        .add_extension(x509.SubjectAlternativeName([x509.DNSName(server_cn)]), critical=False)
+        .add_extension(
+            x509.SubjectAlternativeName([x509.DNSName(server_cn)]),
+            critical=False,
+        )
         .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
         .sign(private_key=issuer_sk, algorithm=issuer_hash)
     )

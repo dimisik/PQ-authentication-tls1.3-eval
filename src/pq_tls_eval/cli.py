@@ -30,6 +30,7 @@ from pq_tls_eval.cert_chains import (
     default_mixed_chain_presets,
     generate_real_x509_chain,
 )
+from pq_tls_eval.openssl_harness import run_openssl_tls13_benchmark
 from pq_tls_eval.pcap_analyzer import analyze_pcap, write_trace_csv
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -145,6 +146,32 @@ def cmd_parse_pcap(args: argparse.Namespace) -> None:
         print(f"Wrote CSV to {args.output_csv}")
 
 
+def cmd_run_bench(args: argparse.Namespace) -> None:
+    icas = tuple(a.strip().lower() for a in args.icas.split(",") if a.strip())
+    res = run_openssl_tls13_benchmark(
+        root_alg=args.root.strip().lower(),
+        ica_algs=icas,
+        leaf_alg=args.leaf.strip().lower(),
+        iterations=args.iterations,
+        port=args.port,
+        groups=args.groups,
+        output_dir=Path(args.output_dir) if args.output_dir else None,
+        openssl_bin=args.openssl_bin,
+        capture_tshark=args.tshark,
+        tshark_interface=args.interface,
+    )
+    print(f"\n[OpenSSL TLS 1.3] {res.chain_description}")
+    print(f"  Succeeded: {res.succeeded}/{res.iterations}")
+    print(f"  Mean={res.mean_ms:.2f} ms, 50th={res.p50_ms:.2f} ms, 95th={res.p95_ms:.2f} ms")
+    print(f"  Chain PEM: {res.chain_pem_path}")
+    if res.pcap_records:
+        durs = np.array([r.handshake_duration_s * 1000.0 for r in res.pcap_records])
+        print(
+            f"  tshark: {len(durs)} handshakes, Mean={np.mean(durs):.2f} ms, "
+            f"95th={np.percentile(durs, 95):.2f} ms"
+        )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pq-tls-eval",
@@ -156,7 +183,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_gen = sub.add_parser("generate-chain", help="Generate & verify a real homogeneous or mixed X.509v3 cert chain.")
     p_gen.add_argument("--root", required=True, help="Root CA algorithm (e.g., ml-dsa-87, falcon1024)")
-    p_gen.add_argument("--icas", required=True, help="Comma-separated ICA algorithms (e.g., ml-dsa-65 or ml-dsa-65,ml-dsa-44)")
+    p_gen.add_argument("--icas", default="", help="Comma-separated ICA algorithms (e.g., ml-dsa-65 or ml-dsa-65,ml-dsa-44); empty for none")
     p_gen.add_argument("--leaf", required=True, help="Server leaf algorithm (e.g., ml-dsa-44, ecdsa-p256, dilithium4)")
     p_gen.add_argument("--name", default="")
     p_gen.add_argument("--cn", default="pq-tls-eval.example")
@@ -171,6 +198,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_chains.add_argument("--iterations", type=int, default=15)
     p_chains.add_argument("--output-dir", default="")
     p_chains.set_defaults(func=cmd_benchmark_chains)
+
+    p_run = sub.add_parser("run-bench", help="Run live openssl s_server/s_client TLS 1.3 handshakes (optionally with tshark).")
+    p_run.add_argument("--root", default="ml-dsa-87")
+    p_run.add_argument("--icas", default="ml-dsa-65", help="Comma-separated; empty for none")
+    p_run.add_argument("--leaf", default="ml-dsa-44")
+    p_run.add_argument("--iterations", type=int, default=50)
+    p_run.add_argument("--port", type=int, default=12121)
+    p_run.add_argument("--groups", default="")
+    p_run.add_argument("--openssl-bin", default="openssl")
+    p_run.add_argument("--output-dir", default="")
+    p_run.add_argument("--tshark", action="store_true")
+    p_run.add_argument("--interface", default="lo")
+    p_run.set_defaults(func=cmd_run_bench)
 
     p_pcap = sub.add_parser("parse-pcap", help="Parse a real tshark TLS 1.3 pcap file.")
     p_pcap.add_argument("--pcap", required=True)

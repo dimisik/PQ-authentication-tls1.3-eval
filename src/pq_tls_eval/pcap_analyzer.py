@@ -2,11 +2,9 @@
 Modernized Python 3 ``tshark`` TLS 1.3 Handshake PCAP Analyzer.
 
 Replaces the legacy Python 2 ``legacy/handshake_time/handshake_time`` script.
-Parses ``tshark`` TLS/TCP packet summaries to extract per-handshake:
-- TCP SYN / SYN-ACK RTT (seconds)
-- TLS 1.3 Handshake Duration (ClientHello -> Application Data)
-- Certificate Transfer Duration (ServerHello -> Change Cipher Spec)
-- Total Certificate Flight Bytes
+Handles both split and coalesced TLS 1.3 records (e.g., ``Server Hello, Change Cipher Spec,
+Application Data`` inside a single TCP segment) and extracts packet byte length reliably
+across Wireshark/tshark column layouts.
 """
 
 from __future__ import annotations
@@ -16,6 +14,8 @@ import re
 import subprocess
 from dataclasses import asdict, dataclass
 from pathlib import Path
+
+_PROTO_LEN_RE = re.compile(r"\b(?:TLSv1\.3|TLSv1\.2|SSL|TLS|TCP)\s+(\d+)\b")
 
 
 @dataclass(frozen=True)
@@ -31,6 +31,13 @@ class HandshakeTraceRecord:
     tcp_rtt_s: float
     cert_transfer_duration_s: float
     cert_transfer_bytes: float
+
+
+def _extract_pkt_len(line: str, tokens: list[str]) -> float:
+    m = _PROTO_LEN_RE.search(line)
+    if m:
+        return float(m.group(1))
+    return float(tokens[5]) if tokens[5].isdigit() else float(tokens[6])
 
 
 def parse_tshark_output(tshark_stdout: str) -> list[HandshakeTraceRecord]:
@@ -56,13 +63,13 @@ def parse_tshark_output(tshark_stdout: str) -> list[HandshakeTraceRecord]:
         if not line:
             continue
         tokens = line.split(" ")
-        if len(tokens) < 7:
+        if len(tokens) < 6:
             continue
 
         try:
             frame_no = int(tokens[0])
             ts = float(tokens[1])
-            pkt_len = float(tokens[5]) if tokens[5].isdigit() else float(tokens[6])
+            pkt_len = _extract_pkt_len(line, tokens)
         except (ValueError, IndexError):
             continue
 
@@ -77,38 +84,51 @@ def parse_tshark_output(tshark_stdout: str) -> list[HandshakeTraceRecord]:
             loop_count += 1
             start_frame = frame_no
             start_time = ts
+            cert_flag = False
+            end_flag = False
             continue
-        if "Server Hello" in line:
+
+        # Note: TLS 1.3 records can be coalesced in one TCP segment
+        # (e.g., "Server Hello, Change Cipher Spec, Application Data"),
+        # so evaluate Server Hello -> Application Data -> Change Cipher Spec without skipping.
+        has_sh = "Server Hello" in line
+        has_ccs = "Change Cipher Spec" in line
+        has_app = "Application Data" in line
+
+        if has_sh:
             cert_bytes = pkt_len
             cert_dur = 0.0
             cert_flag = True
             cert_start = ts
             cert_stop = ts
-            continue
-        if "Change Cipher Spec" in line:
-            cert_flag = False
-            cert_dur = max(0.0, cert_stop - cert_start)
-            end_flag = True
-            continue
-        if "Application Data" in line:
+
+        if has_app and cert_flag and not has_sh:
+            cert_bytes += pkt_len
+            cert_stop = ts
+
+        if has_ccs:
             if cert_flag:
-                cert_bytes += pkt_len
                 cert_stop = ts
-            if end_flag and loop_count > 0:
-                records.append(
-                    HandshakeTraceRecord(
-                        handshake_index=loop_count,
-                        start_frame=start_frame,
-                        start_time_s=round(start_time, 6),
-                        finish_frame=frame_no,
-                        finish_time_s=round(ts, 6),
-                        handshake_duration_s=round(max(0.0, ts - start_time), 6),
-                        tcp_rtt_s=round(rtt, 6),
-                        cert_transfer_duration_s=round(cert_dur, 6),
-                        cert_transfer_bytes=round(cert_bytes, 1),
-                    )
+                cert_dur = max(0.0, cert_stop - cert_start)
+                cert_flag = False
+            end_flag = True
+
+        # Final client/server Application Data after Change Cipher Spec completes handshake
+        if has_app and end_flag and not has_sh and loop_count > 0:
+            records.append(
+                HandshakeTraceRecord(
+                    handshake_index=loop_count,
+                    start_frame=start_frame,
+                    start_time_s=round(start_time, 6),
+                    finish_frame=frame_no,
+                    finish_time_s=round(ts, 6),
+                    handshake_duration_s=round(max(0.0, ts - start_time), 6),
+                    tcp_rtt_s=round(rtt, 6),
+                    cert_transfer_duration_s=round(cert_dur, 6),
+                    cert_transfer_bytes=round(cert_bytes, 1),
                 )
-                end_flag = False
+            )
+            end_flag = False
 
     return records
 

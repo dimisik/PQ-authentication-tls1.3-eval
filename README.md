@@ -64,11 +64,12 @@ PQ-authentication-tls1.3-eval/
 ├── src/pq_tls_eval/
 │   ├── algorithms.py                    # NDSS 2020 Tables I–III + FIPS 204/205/206 + live benchmarks
 │   ├── cert_chains.py                   # Real X.509v3 mixed/homogeneous chain generator & verifier
+│   ├── openssl_harness.py               # Python openssl s_server/s_client (+tshark) TLS 1.3 harness
 │   ├── pcap_analyzer.py                 # Modernized Python 3 tshark TLS 1.3 pcap parser + CSV export
 │   └── cli.py                           # Unified CLI (`pq-tls-eval`)
 ├── scripts/
 │   ├── generate_mixed_chain.py          # Standalone mixed X.509v3 certificate chain generator
-│   └── run_openssl35_tls_bench.sh       # Live OpenSSL 3.5+ native PQ TLS 1.3 s_server/s_client harness
+│   └── run_openssl_tls_bench.py         # Live OpenSSL 3.5+ native PQ TLS 1.3 s_server/s_client harness
 ├── docker/Dockerfile                    # Ubuntu 24.04 + OpenSSL 3.5 LTS + Python 3.12 + tshark
 ├── legacy/                              # Archived original 2020 OQS-OpenSSL 1.1.1 / Nginx / Siege scripts
 └── tests/                               # Automated pytest suite
@@ -112,7 +113,7 @@ To run real wire-level `s_server` / `s_client` PQ TLS 1.3 handshakes (including 
 ```bash
 docker build -t pq-tls-eval -f docker/Dockerfile .
 docker run --rm -it pq-tls-eval \
-  ./scripts/run_openssl35_tls_bench.sh mldsa87 mldsa65 mldsa44 100 12121
+  python scripts/run_openssl_tls_bench.py --root ml-dsa-87 --icas ml-dsa-65 --leaf ml-dsa-44 --iterations 100 --port 12121 --tshark
 ```
 
 ---
