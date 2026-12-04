@@ -1,9 +1,12 @@
 """
-Unified Command-Line Interface for ``pq-tls-eval``.
+Unified Command-Line Interface for ``pq-tls-eval`` (NDSS 2020 — Real-Measurement Tooling).
 
-Reproduces tables, figures, live FIPS 204 X.509 mixed certificate chains,
-global TLS 1.3 handshake simulations, server throughput curves, and pcap parsing
-for Sikeridis, Kampanakis, and Devetsikiotis (NDSS 2020).
+Commands:
+- ``catalog``: NDSS 2020 Tables I–III parameters and 2026 FIPS standardization status
+- ``benchmark-live``: Live Rust/OpenSSL FIPS 204 (ML-DSA) vs Classical crypto benchmarks
+- ``generate-chain``: Generate & cryptographically verify a real X.509v3 homogeneous or mixed cert chain
+- ``benchmark-chains``: Generate, verify, and measure all real homogeneous & mixed X.509v3 chain presets
+- ``parse-pcap``: Parse real ``tshark`` TLS 1.3 captures with Mean / 50th / 95th percentile reporting & CSV export
 """
 
 from __future__ import annotations
@@ -12,6 +15,8 @@ import argparse
 import json
 from dataclasses import asdict
 from pathlib import Path
+
+import numpy as np
 
 from pq_tls_eval.algorithms import (
     MODERN_ALGORITHMS,
@@ -26,18 +31,6 @@ from pq_tls_eval.cert_chains import (
     generate_real_x509_chain,
 )
 from pq_tls_eval.pcap_analyzer import analyze_pcap, write_trace_csv
-from pq_tls_eval.plotting import (
-    plot_fig1_cert_chain_sizes,
-    plot_fig2_global_handshake_latency,
-    plot_fig3_server_throughput,
-    plot_fig4_live_x509_benchmarks,
-)
-from pq_tls_eval.tls_simulator import (
-    ndss2020_paper_chain_suite,
-    simulate_global_topology,
-    simulate_server_throughput,
-    simulate_tls13_handshakes,
-)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -91,11 +84,10 @@ def cmd_generate_chain(args: argparse.Namespace) -> None:
             print(f"  Saved PEM/Key artifacts:  {art.output_dir}")
     else:
         m = compute_analytical_chain_metrics(spec)
-        print(f"\nAnalytical Mixed/Homogeneous Chain Estimate (includes non-local/legacy PQ alg): {m.name}")
+        print(f"\nDeterministic DER Byte Sizing (includes archived/legacy Round 2 alg): {m.name}")
         print(f"  Cert chain DER (no root): {m.cert_chain_der_kb:.2f} KB")
         print(f"  CertificateVerify size:   {m.cert_verify_kb:.2f} KB")
-        print(f"  Total auth flight:        {m.total_auth_flight_kb:.2f} KB (exceeds initcwnd: {m.exceeds_initcwnd})")
-        print(f"  Server sign / Client ver: {m.server_sign_ms:.2f} ms / {m.client_verify_ms:.2f} ms")
+        print(f"  Total auth flight:        {m.total_auth_flight_kb:.2f} KB (exceeds 14.5 KB initcwnd: {m.exceeds_initcwnd})")
 
 
 def cmd_benchmark_live(args: argparse.Namespace) -> None:
@@ -110,110 +102,81 @@ def cmd_benchmark_live(args: argparse.Namespace) -> None:
         )
 
 
+def cmd_benchmark_chains(args: argparse.Namespace) -> None:
+    out_dir = Path(args.output_dir) if args.output_dir else None
+    print("\n=== Live Real X.509v3 Homogeneous & Mixed Certificate Chain Benchmarks ===\n")
+    print("| Chain | Mixed | Chain DER (KB) | CertVerify (KB) | Total Flight (KB) | Sign (ms) | Verify (ms) |")
+    print("| :--- | :---: | :---: | :---: | :---: | :---: | :---: |")
+    artifacts = []
+    for spec in default_mixed_chain_presets():
+        sub_dir = None
+        if out_dir is not None:
+            slug = spec.name.lower().replace(" ", "_").replace(":", "").replace("->", "_to_").replace("(", "").replace(")", "")
+            sub_dir = out_dir / "certs" / slug
+        art = generate_real_x509_chain(spec, output_dir=sub_dir, timing_iterations=args.iterations)
+        artifacts.append(asdict(art))
+        print(
+            f"| {art.name} | {'Yes' if art.is_mixed else 'No'} | "
+            f"{art.transmitted_chain_der_bytes / 1000:.2f} | {art.cert_verify_sig_bytes / 1000:.2f} | "
+            f"{art.total_auth_flight_bytes / 1000:.2f} | {art.server_cert_verify_sign_ms:.3f} | "
+            f"{art.client_full_chain_verify_ms:.3f} |"
+        )
+    if out_dir is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        report = out_dir / "live_x509_benchmarks.json"
+        report.write_text(json.dumps(artifacts, indent=2), encoding="utf-8")
+        print(f"\nSaved PEM/Key chains and JSON report to {out_dir}")
+
+
 def cmd_parse_pcap(args: argparse.Namespace) -> None:
     records = analyze_pcap(Path(args.pcap), port=args.port)
-    print(f"Extracted {len(records)} TLS 1.3 handshakes from {args.pcap}")
+    if records:
+        durs = np.array([r.handshake_duration_s * 1000.0 for r in records])
+        rtts = np.array([r.tcp_rtt_s * 1000.0 for r in records])
+        print(
+            f"[TLS 1.3] Parsed {len(records)} handshakes from {args.pcap} | "
+            f"Mean={np.mean(durs):.2f} ms, 50th={np.percentile(durs, 50):.2f} ms, "
+            f"95th={np.percentile(durs, 95):.2f} ms, Mean RTT={np.mean(rtts):.2f} ms"
+        )
+    else:
+        print(f"No complete TLS 1.3 handshakes found in {args.pcap}")
     if args.output_csv:
         write_trace_csv(records, Path(args.output_csv))
         print(f"Wrote CSV to {args.output_csv}")
 
 
-def cmd_reproduce(args: argparse.Namespace) -> None:
-    out_dir = Path(args.output_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    certs_dir = out_dir / "certs"
-
-    print("1/6 Running live FIPS 204 (ML-DSA) vs Classical cryptographic microbenchmarks...")
-    live_crypto = benchmark_live_algorithms(iterations=30)
-
-    print("2/6 Generating & verifying real X.509v3 homogeneous and mixed certificate chains...")
-    presets = default_mixed_chain_presets()
-    live_chains = []
-    for spec in presets:
-        safe_dir = certs_dir / spec.name.lower().replace(" ", "_").replace(":", "").replace("->", "_to_").replace("(", "").replace(")", "")
-        live_chains.append(generate_real_x509_chain(spec, output_dir=safe_dir, timing_iterations=10))
-
-    print("3/6 Reproducing Table IV (Mixed Falcon 1024 + Dilithium IV at 11 ms RTT)...")
-    table4_specs = [
-        ChainSpec("RSA 3072", "rsa3072", ("rsa3072",), "rsa3072"),
-        ChainSpec("Dilithium IV", "dilithium4", ("dilithium4",), "dilithium4"),
-        ChainSpec("Falcon 1024", "falcon1024", ("falcon1024",), "falcon1024"),
-        ChainSpec("Fal. 1024 & Dil. IV (Mixed)", "falcon1024", ("falcon1024",), "dilithium4"),
-    ]
-    table4_sim = [asdict(simulate_tls13_handshakes(s, rtt_ms=11.0, num_handshakes=1000, seed=args.seed)) for s in table4_specs]
-
-    print("4/6 Reproducing Section V-E (Figure 9 & Table V: Global 6-region evaluation)...")
-    global_res = simulate_global_topology(ndss2020_paper_chain_suite(), handshakes_per_region=500, seed=args.seed)
-
-    print("5/6 Reproducing Section V-F (Figures 11 & 12: Server throughput under Siege load)...")
-    lvl1_tp = simulate_server_throughput(
-        [
-            ChainSpec("RSA 3072", "rsa3072", ("rsa3072",), "rsa3072"),
-            ChainSpec("Dilithium II", "dilithium2", ("dilithium2",), "dilithium2"),
-            ChainSpec("Falcon 512", "falcon512", ("falcon512",), "falcon512"),
-            ChainSpec("Picnic L1FS", "picnic_l1fs", ("picnic_l1fs",), "picnic_l1fs"),
-        ]
-    )
-    lvl35_tp = simulate_server_throughput(table4_specs)
-
-    print("6/6 Generating publication figures and JSON report...")
-    f1 = plot_fig1_cert_chain_sizes(out_dir / "fig1_cert_chain_sizes.png")
-    f2 = plot_fig2_global_handshake_latency(global_res, out_dir / "fig2_global_handshake_latency.png")
-    f3 = plot_fig3_server_throughput(lvl1_tp, lvl35_tp, out_dir / "fig3_server_throughput.png")
-    f4 = plot_fig4_live_x509_benchmarks(live_chains, out_dir / "fig4_live_x509_benchmarks.png")
-
-    report = {
-        "live_crypto_benchmarks": live_crypto,
-        "live_x509_chains": [asdict(c) for c in live_chains],
-        "table4_mixed_chain_11ms_rtt": table4_sim,
-        "global_topology_table5": global_res,
-        "server_throughput_level1": lvl1_tp,
-        "server_throughput_level35": lvl35_tp,
-        "figures": [str(f1), str(f2), str(f3), str(f4)],
-    }
-    report_path = out_dir / "reproduction_report.json"
-    report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
-
-    print("\nReproduction complete!")
-    print(f"  - Report: {report_path}")
-    print(f"  - Certs:  {certs_dir}")
-    for f in (f1, f2, f3, f4):
-        print(f"  - Figure: {f}")
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pq-tls-eval",
-        description="Reproducible PQ TLS 1.3 Authentication Evaluation & Mixed X.509 Chain Generator (NDSS 2020).",
+        description="Real-Measurement PQ TLS 1.3 Evaluation & Mixed X.509 Chain Tooling (NDSS 2020).",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_cat = sub.add_parser("catalog", help="Show NDSS 2020 algorithms, sizes, and 2026 availability.")
-    p_cat.set_defaults(func=cmd_catalog)
+    sub.add_parser("catalog", help="Show NDSS 2020 Tables I–III algorithms and 2026 availability.").set_defaults(func=cmd_catalog)
 
-    p_gen = sub.add_parser("generate-chain", help="Generate & verify a homogeneous or mixed X.509v3 cert chain.")
+    p_gen = sub.add_parser("generate-chain", help="Generate & verify a real homogeneous or mixed X.509v3 cert chain.")
     p_gen.add_argument("--root", required=True, help="Root CA algorithm (e.g., ml-dsa-87, falcon1024)")
     p_gen.add_argument("--icas", required=True, help="Comma-separated ICA algorithms (e.g., ml-dsa-65 or ml-dsa-65,ml-dsa-44)")
     p_gen.add_argument("--leaf", required=True, help="Server leaf algorithm (e.g., ml-dsa-44, ecdsa-p256, dilithium4)")
-    p_gen.add_argument("--name", default="", help="Optional display name")
-    p_gen.add_argument("--cn", default="pq-tls-eval.example", help="Server Common Name / SAN")
-    p_gen.add_argument("--output-dir", default="", help="Directory to save RootCA.crt, ICA*.crt, Server.crt, chain.pem, Server.key")
+    p_gen.add_argument("--name", default="")
+    p_gen.add_argument("--cn", default="pq-tls-eval.example")
+    p_gen.add_argument("--output-dir", default="")
     p_gen.set_defaults(func=cmd_generate_chain)
 
     p_bench = sub.add_parser("benchmark-live", help="Run live FIPS 204 ML-DSA vs Classical crypto benchmarks.")
     p_bench.add_argument("--iterations", type=int, default=40)
     p_bench.set_defaults(func=cmd_benchmark_live)
 
-    p_pcap = sub.add_parser("parse-pcap", help="Parse a tshark TLS 1.3 pcap file (Python 3 replacement).")
+    p_chains = sub.add_parser("benchmark-chains", help="Generate, verify, and benchmark all real X.509v3 mixed/homogeneous presets.")
+    p_chains.add_argument("--iterations", type=int, default=15)
+    p_chains.add_argument("--output-dir", default="")
+    p_chains.set_defaults(func=cmd_benchmark_chains)
+
+    p_pcap = sub.add_parser("parse-pcap", help="Parse a real tshark TLS 1.3 pcap file.")
     p_pcap.add_argument("--pcap", required=True)
     p_pcap.add_argument("--port", type=int, default=12121)
     p_pcap.add_argument("--output-csv", default="")
     p_pcap.set_defaults(func=cmd_parse_pcap)
-
-    p_rep = sub.add_parser("reproduce", help="Reproduce all tables, live X.509 chains, simulations, and figures.")
-    p_rep.add_argument("--output-dir", default=str(REPO_ROOT / "results"))
-    p_rep.add_argument("--seed", type=int, default=42)
-    p_rep.set_defaults(func=cmd_reproduce)
 
     return parser
 

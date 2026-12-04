@@ -1,6 +1,6 @@
 # Post-Quantum Authentication in TLS 1.3 (`PQ-authentication-tls1.3-eval`)
 
-Reproducible evaluation framework, real X.509v3 mixed certificate chain generator, and OpenSSL 3.5+ live TLS 1.3 benchmark harness for the NDSS 2020 paper:
+Reproducible real-measurement tooling, X.509v3 mixed certificate chain generator, and OpenSSL 3.5+ live TLS 1.3 benchmark harness for the NDSS 2020 paper:
 
 > **Post-Quantum Authentication in TLS 1.3: A Performance Study**  
 > Dimitrios Sikeridis, Panos Kampanakis, and Michael Devetsikiotis  
@@ -64,12 +64,9 @@ PQ-authentication-tls1.3-eval/
 ├── src/pq_tls_eval/
 │   ├── algorithms.py                    # NDSS 2020 Tables I–III + FIPS 204/205/206 + live benchmarks
 │   ├── cert_chains.py                   # Real X.509v3 mixed/homogeneous chain generator & verifier
-│   ├── tls_simulator.py                 # Global 6-region latency (Fig. 9/Tab. V) & server throughput (Figs. 11–12)
-│   ├── pcap_analyzer.py                 # Modernized Python 3 tshark TLS 1.3 pcap parser
-│   ├── plotting.py                      # Matplotlib figure generators
+│   ├── pcap_analyzer.py                 # Modernized Python 3 tshark TLS 1.3 pcap parser + CSV export
 │   └── cli.py                           # Unified CLI (`pq-tls-eval`)
 ├── scripts/
-│   ├── reproduce_all.py                 # One-command reproduction (live certs, benchmarks, sims, plots)
 │   ├── generate_mixed_chain.py          # Standalone mixed X.509v3 certificate chain generator
 │   └── run_openssl35_tls_bench.sh       # Live OpenSSL 3.5+ native PQ TLS 1.3 s_server/s_client harness
 ├── docker/Dockerfile                    # Ubuntu 24.04 + OpenSSL 3.5 LTS + Python 3.12 + tshark
@@ -79,28 +76,32 @@ PQ-authentication-tls1.3-eval/
 
 ---
 
-## Quickstart & Reproduction
+## Quickstart & Real Experiments
 
 Requires **Python 3.11+** (`cryptography >= 48.0` provides native Rust/OpenSSL ML-DSA-44/65/87 X.509 signing and verification):
 
 ```bash
 python -m venv .venv
 .venv\Scripts\Activate.ps1               # Linux/macOS: source .venv/bin/activate
-pip install numpy scipy matplotlib cryptography pytest
+pip install numpy cryptography pytest
 
-# 1. Full reproduction: live FIPS 204 benchmarks, real mixed X.509 chains, simulations & figures
-python scripts/reproduce_all.py --output-dir results --seed 42
+# 1. Live Rust/OpenSSL FIPS 204 (ML-DSA) vs Classical crypto benchmarks
+python -m pq_tls_eval.cli benchmark-live --iterations 50
 
-# 2. Generate & verify a custom mixed X.509v3 certificate chain (PEM + DER + Key)
+# 2. Generate, verify, and benchmark all real X.509v3 homogeneous & mixed chain presets
+python -m pq_tls_eval.cli benchmark-chains --output-dir results
+
+# 3. Generate & verify a custom mixed X.509v3 certificate chain (PEM + DER + Key)
 python scripts/generate_mixed_chain.py \
   --root ml-dsa-87 --icas ml-dsa-65 --leaf ml-dsa-44 \
   --output-dir results/certs/mixed_mldsa
 
-# 3. Analytical sizing for legacy/NDSS 2020 mixed chains (e.g., Falcon 1024 + Dilithium IV)
+# 4. Deterministic DER sizing for archived/NDSS 2020 mixed chains (e.g., Falcon 1024 + Dilithium IV)
 python scripts/generate_mixed_chain.py \
   --root falcon1024 --icas falcon1024 --leaf dilithium4
 
-# 4. Run verification tests
+# 5. Parse a real tshark TLS 1.3 capture & run tests
+python -m pq_tls_eval.cli parse-pcap --pcap capture.pcap --port 12121
 pytest -v
 ```
 
